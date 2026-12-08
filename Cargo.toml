@@ -40,7 +40,7 @@ nalgebra = "0.33"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 anyhow = "1"
 bytemuck = { version = "1", features = ["extern_crate_alloc"] }
-notify = "8.2.0"
+notify = "9.0.0"
 notify-debouncer-full = "0.7.0"
 tokio = { version = "1", features = ["full"] }
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
