@@ -1,7 +1,7 @@
 [package]
 name = "docindex"
 version = "0.2.0"
-edition = "2021"
+edition = "2024"
 rust-version = "1.92"
 description = "Lightweight document indexer with hierarchical tree retrieval"
 license = "MIT"
@@ -16,9 +16,11 @@ exclude = [
     "Makefile",
     "SECURITY.md",
     "SKILL.md",
+    "clippy.toml",
     "deny.toml",
     "docs/",
     "fixtures/",
+    "rust-toolchain.toml",
     "tests/",
 ]
 
@@ -31,21 +33,19 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 clap = { version = "4.5", features = ["derive"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
-memmap2 = "0.9"
 pulldown-cmark = "0.12"
 pdf-extract = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-nalgebra = "0.33"
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", features = ["blocking", "json"] }
-anyhow = "1"
-bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+thiserror = "2"
 notify = "8.2.0"
 notify-debouncer-full = "0.7.0"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "server", "transport-io"] }
 schemars = "1"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-24", "load-dynamic"] }
@@ -57,6 +57,21 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 rmcp = { version = "3.12", default-features = false, features = ["client", "transport-async-rw"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# Naming types like `SearchResult` in `search` or `ValidationError` in `hardening` is idiomatic.
+module_name_repetitions = "allow"
+# Avoid excessive `#[must_use]` noise on plain getters and helper methods.
+must_use_candidate = "allow"
+# `assert!(x.is_empty(), "context")` with custom messages is clearer than `assert_eq!(x, [] as [T; 0])`.
+assert_is_empty = "allow"
 
 [[test]]
 name = "test_parser"

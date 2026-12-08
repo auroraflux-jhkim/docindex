@@ -1,3 +1,5 @@
+#![allow(clippy::cast_precision_loss)]
+
 use docindex::index::gmm::gmm_cluster;
 
 #[test]
@@ -35,9 +37,8 @@ fn test_responsibilities_match_assignments() {
         let argmax = row
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .map(|(j, _)| j)
-            .unwrap_or(0);
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(j, _)| j);
         assert_eq!(
             argmax, result.assignments[i],
             "argmax(responsibilities[{i}])={argmax} != assignments[{i}]={}",

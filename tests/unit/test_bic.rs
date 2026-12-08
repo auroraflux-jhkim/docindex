@@ -1,3 +1,5 @@
+#![allow(clippy::cast_precision_loss)]
+
 use docindex::index::gmm::{bic_sweep, gmm_cluster};
 
 #[test]

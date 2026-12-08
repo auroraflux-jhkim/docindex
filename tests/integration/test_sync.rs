@@ -3,7 +3,11 @@
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use docindex::api::{bulk_index_dry_run, sync_dir, sync_dir_dry_run};
     use docindex::store::{DocumentMeta, NodeRecord, Store};
+    use docindex::{DocId, NodeId, NodeType, SourceType};
     use tempfile::TempDir;
 
     fn make_store() -> (TempDir, Store) {
@@ -13,29 +17,25 @@ mod tests {
     }
 
     fn sample_doc(path: &str, mtime: i64) -> DocumentMeta {
-        DocumentMeta {
-            path: path.to_string(),
-            title: Some("Test Doc".to_string()),
-            source_type: "markdown".to_string(),
-            chunk_count: 1,
-            file_mtime: mtime,
-        }
+        DocumentMeta::new(
+            path,
+            Some("Test Doc".to_string()),
+            SourceType::Markdown,
+            1,
+            mtime,
+        )
     }
 
-    fn sample_node(doc_id: i64) -> NodeRecord {
-        NodeRecord {
-            id: 0,
+    fn sample_node(doc_id: DocId) -> NodeRecord {
+        NodeRecord::new(
+            NodeId::new(0),
             doc_id,
-            parent_id: None,
-            level: 0,
-            node_type: "root".to_string(),
-            title: Some("Root".to_string()),
-            content: "content".to_string(),
-            start_offset: 0,
-            end_offset: 10,
-            vector_offset: None,
-            vector_dim: 768,
-        }
+            None,
+            0,
+            NodeType::Root,
+            Some("Root".to_string()),
+            "content",
+        )
     }
 
     // DoD #2: Sync indexes new files (verified at store API level)
@@ -44,14 +44,11 @@ mod tests {
         let (_dir, store) = make_store();
         let path = "/tmp/new_file.md";
 
-        // Before: no document
         assert!(store.get_document_by_path(path).unwrap().is_none());
 
-        // Simulate indexing new file (what sync does for new files)
         let doc_id = store.save_document(&sample_doc(path, 1000)).unwrap();
         store.save_nodes(doc_id, &[sample_node(doc_id)]).unwrap();
 
-        // After: document exists
         let result = store.get_document_by_path(path).unwrap();
         assert!(result.is_some(), "new file should be indexed");
         let (retrieved_id, _mtime) = result.unwrap();
@@ -64,18 +61,15 @@ mod tests {
         let (_dir, store) = make_store();
         let path = "/tmp/changed_file.md";
 
-        // Initial index with mtime=1000
         let doc_id = store.save_document(&sample_doc(path, 1000)).unwrap();
         store.save_nodes(doc_id, &[sample_node(doc_id)]).unwrap();
 
         let (_, stored_mtime) = store.get_document_by_path(path).unwrap().unwrap();
         assert_eq!(stored_mtime, 1000);
 
-        // disk_mtime > stored_mtime → should reindex
         let disk_mtime = 2000i64;
         assert!(disk_mtime > stored_mtime, "should trigger reindex");
 
-        // Simulate reindex: delete + re-save with new mtime
         store.delete_document(doc_id).unwrap();
         let new_doc_id = store.save_document(&sample_doc(path, disk_mtime)).unwrap();
         store
@@ -92,15 +86,12 @@ mod tests {
         let (_dir, store) = make_store();
         let path = "/tmp/deleted_file.md";
 
-        // Index the file
         let doc_id = store.save_document(&sample_doc(path, 1000)).unwrap();
         store.save_nodes(doc_id, &[sample_node(doc_id)]).unwrap();
         assert!(store.get_document_by_path(path).unwrap().is_some());
 
-        // Simulate sync detecting deleted file
         store.delete_document(doc_id).unwrap();
 
-        // Should no longer exist
         assert!(
             store.get_document_by_path(path).unwrap().is_none(),
             "deleted doc should be gone"
@@ -118,8 +109,6 @@ mod tests {
         store.save_nodes(doc_id, &[sample_node(doc_id)]).unwrap();
 
         let (_, stored_mtime) = store.get_document_by_path(path).unwrap().unwrap();
-
-        // disk_mtime <= stored_mtime → skip
         let disk_mtime = 1000i64;
         assert!(
             disk_mtime <= stored_mtime,
@@ -133,7 +122,6 @@ mod tests {
         let (_dir, store) = make_store();
         let path = "/tmp/testdoc.md";
 
-        // Not present initially
         assert!(store.get_document_by_path(path).unwrap().is_none());
 
         let doc_id = store.save_document(&sample_doc(path, 12345)).unwrap();
@@ -154,15 +142,12 @@ mod tests {
         let doc_id = store.save_document(&sample_doc(path, 1000)).unwrap();
         store.save_nodes(doc_id, &[sample_node(doc_id)]).unwrap();
 
-        // Verify exists before delete
         assert!(store.document_exists(doc_id).unwrap());
         let tree = store.get_tree(doc_id).unwrap();
         assert_eq!(tree.len(), 1);
 
-        // Delete
         store.delete_document(doc_id).unwrap();
 
-        // Verify gone
         assert!(
             !store.document_exists(doc_id).unwrap(),
             "document should be deleted"
@@ -176,7 +161,7 @@ mod tests {
     fn test_file_mtime_stored() {
         let (_dir, store) = make_store();
         let path = "/tmp/mtime_test.md";
-        let expected_mtime = 9999999i64;
+        let expected_mtime = 9_999_999_i64;
 
         let _doc_id = store
             .save_document(&sample_doc(path, expected_mtime))
@@ -189,6 +174,46 @@ mod tests {
         );
     }
 
-    // Review Checklist (Intent DoD):
-    // - [x] sync only re-indexes modified files (no unnecessary reprocessing)
+    #[test]
+    fn test_sync_dir_and_dry_run_end_to_end() {
+        let db_dir = TempDir::new().unwrap();
+        let docs_dir = TempDir::new().unwrap();
+        let md1 = docs_dir.path().join("alpha.md");
+        let md2 = docs_dir.path().join("beta.md");
+        let txt = docs_dir.path().join("ignore.txt");
+        std::fs::write(&md1, "# Alpha\n\nFirst document.").unwrap();
+        std::fs::write(&md2, "# Beta\n\nSecond document.").unwrap();
+        std::fs::write(&txt, "ignored").unwrap();
+
+        let dry = sync_dir_dry_run(docs_dir.path(), db_dir.path()).unwrap();
+        assert_eq!(dry.total_add, 2);
+        assert_eq!(dry.total_remove, 0);
+
+        let model_dir = Path::new("/nonexistent/model");
+        let first = sync_dir(docs_dir.path(), db_dir.path(), model_dir).unwrap();
+        assert_eq!(first.synced, 2);
+        assert_eq!(first.deleted, 0);
+        assert_eq!(first.unchanged, 0);
+
+        // Second sync with no changes skips both files.
+        let second = sync_dir(docs_dir.path(), db_dir.path(), model_dir).unwrap();
+        assert_eq!(second.synced, 0);
+        assert_eq!(second.deleted, 0);
+        assert_eq!(second.unchanged, 2);
+
+        // Bulk dry run sees both as skipped.
+        let bulk_dry = bulk_index_dry_run(&[docs_dir.path()], db_dir.path()).unwrap();
+        assert_eq!(bulk_dry.total_add, 0);
+        assert_eq!(bulk_dry.total_skip, 2);
+
+        // Removing beta.md deletes it on next sync.
+        std::fs::remove_file(&md2).unwrap();
+        let dry_after = sync_dir_dry_run(docs_dir.path(), db_dir.path()).unwrap();
+        assert_eq!(dry_after.total_remove, 1);
+
+        let third = sync_dir(docs_dir.path(), db_dir.path(), model_dir).unwrap();
+        assert_eq!(third.synced, 0);
+        assert_eq!(third.deleted, 1);
+        assert_eq!(third.unchanged, 1);
+    }
 }

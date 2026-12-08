@@ -1,30 +1,79 @@
+//! JSON Schema generation for `docindex` tool and subcommand parameters.
+
+use std::str::FromStr;
+
 use schemars::JsonSchema;
 
+use crate::error::{Error, Result};
 use crate::mcp::SearchParams;
 
+/// Supported subcommands with exported JSON Schemas.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SchemaCommand {
+    /// Parameters for the `search` command / MCP tool.
+    Search,
+    /// Parameters for the `info` command / MCP tool.
+    Info,
+}
+
+impl SchemaCommand {
+    /// Returns the canonical command name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Info => "info",
+        }
+    }
+
+    /// Returns the JSON Schema document for this command.
+    pub fn schema(self) -> serde_json::Value {
+        match self {
+            Self::Search => schema_for_search(),
+            Self::Info => schema_for_info(),
+        }
+    }
+}
+
+impl FromStr for SchemaCommand {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "search" => Ok(Self::Search),
+            "info" => Ok(Self::Info),
+            _ => Err(Error::NotFound(format!("unknown command: {s}"))),
+        }
+    }
+}
+
+/// Empty parameter schema for the `info` command/tool.
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct InfoParams {}
+
+/// Generates the JSON Schema for [`SearchParams`].
 pub fn schema_for_search() -> serde_json::Value {
     let schema = schemars::schema_for!(SearchParams);
     serde_json::to_value(schema).unwrap_or_else(|_| serde_json::json!({}))
 }
 
-#[derive(Debug, serde::Deserialize, JsonSchema)]
-pub struct InfoParams {}
-
+/// Generates the JSON Schema for [`InfoParams`].
 pub fn schema_for_info() -> serde_json::Value {
     let schema = schemars::schema_for!(InfoParams);
     serde_json::to_value(schema).unwrap_or_else(|_| serde_json::json!({}))
 }
 
+/// Lists all available schema command names.
 pub fn list_schemas() -> Vec<&'static str> {
-    vec!["search", "info"]
+    vec![SchemaCommand::Search.as_str(), SchemaCommand::Info.as_str()]
 }
 
+/// Returns the JSON Schema for `command`, or `None` if `command` is unknown.
 pub fn get_schema(command: &str) -> Option<serde_json::Value> {
-    match command {
-        "search" => Some(schema_for_search()),
-        "info" => Some(schema_for_info()),
-        _ => None,
-    }
+    command
+        .parse::<SchemaCommand>()
+        .ok()
+        .map(SchemaCommand::schema)
 }
 
 #[cfg(test)]
