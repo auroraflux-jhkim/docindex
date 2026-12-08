@@ -1,0 +1,126 @@
+[package]
+name = "docindex"
+version = "0.2.0"
+edition = "2021"
+description = "Lightweight document indexer with hierarchical tree retrieval"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/auroraflux-jhkim/docindex"
+keywords = ["search", "rag", "raptor", "mcp", "embeddings"]
+categories = ["command-line-utilities", "text-processing"]
+
+[[example]]
+name = "poc_embed"
+path = "examples/poc_embed.rs"
+
+[dependencies]
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-24"] }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+clap = { version = "4.5", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+memmap2 = "0.9"
+pulldown-cmark = "0.12"
+pdf-extract = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+nalgebra = "0.33"
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+anyhow = "1"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+notify = "8.2.0"
+notify-debouncer-full = "0.7.0"
+tokio = { version = "1", features = ["full"] }
+rmcp = { version = "1", features = ["server", "transport-io"] }
+schemars = "1"
+axum = "0.8"
+
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-24", "load-dynamic"] }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "api-24", "download-binaries", "copy-dylibs", "tls-native"] }
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+rmcp = { version = "1", features = ["client", "transport-async-rw"] }
+
+[[test]]
+name = "test_parser"
+path = "tests/unit/test_parser.rs"
+
+[[test]]
+name = "test_store"
+path = "tests/unit/test_store.rs"
+
+[[test]]
+name = "test_search"
+path = "tests/unit/test_search.rs"
+
+[[test]]
+name = "test_chunker"
+path = "tests/unit/test_chunker.rs"
+
+[[test]]
+name = "test_embed"
+path = "tests/unit/test_embed.rs"
+
+[[test]]
+name = "test_index_md"
+path = "tests/integration/test_index_md.rs"
+
+[[test]]
+name = "test_index_pdf"
+path = "tests/integration/test_index_pdf.rs"
+
+[[test]]
+name = "test_search_e2e"
+path = "tests/integration/test_search_e2e.rs"
+
+[[test]]
+name = "test_raptor"
+path = "tests/unit/test_raptor.rs"
+
+[[test]]
+name = "test_raptor_tree"
+path = "tests/integration/test_raptor_tree.rs"
+
+[[test]]
+name = "test_sync"
+path = "tests/integration/test_sync.rs"
+
+[[test]]
+name = "test_watch"
+path = "tests/integration/test_watch.rs"
+
+[[test]]
+name = "test_export"
+path = "tests/unit/test_export.rs"
+
+[[test]]
+name = "test_bic"
+path = "tests/unit/test_bic.rs"
+
+[[test]]
+name = "test_soft_membership"
+path = "tests/unit/test_soft_membership.rs"
+
+[[test]]
+name = "test_tree_traversal"
+path = "tests/unit/test_tree_traversal.rs"
+
+[[test]]
+name = "test_http"
+path = "tests/integration/test_http.rs"
+
+[[test]]
+name = "test_mcp"
+path = "tests/integration/test_mcp.rs"
+
+[[test]]
+name = "test_serve"
+path = "tests/integration/test_serve.rs"
+
+[[test]]
+name = "test_rrf_hybrid"
+path = "tests/unit/test_rrf_hybrid.rs"

@@ -1,0 +1,8 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+vectors.bin
+vectors.bin.bak
+.docindex/
+.DS_Store
