@@ -30,7 +30,7 @@ bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 notify = "8.2.0"
 notify-debouncer-full = "0.7.0"
 tokio = { version = "1", features = ["full"] }
-rmcp = { version = "1", features = ["server", "transport-io"] }
+rmcp = { version = "2", features = ["server", "transport-io"] }
 schemars = "1"
 axum = "0.8"
 
@@ -43,7 +43,7 @@ ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "a
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
-rmcp = { version = "1", features = ["client", "transport-async-rw"] }
+rmcp = { version = "2", features = ["client", "transport-async-rw"] }
 
 [[test]]
 name = "test_parser"
