@@ -1,32 +1,86 @@
+//! S2-Entropy structural and semantic document chunking.
+
+use crate::index::search::cosine_similarity;
 use crate::ingest::parser::DocumentTree;
 
+/// A contiguous chunk of document text produced by [`Chunker`].
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Chunk {
+    /// Combined chunk text.
     pub content: String,
+    /// Starting byte offset in the source document.
     pub start_offset: usize,
+    /// Ending byte offset in the source document.
     pub end_offset: usize,
+    /// Heading level of the first segment in this chunk, if available.
     pub heading_level: Option<u32>,
+    /// Heading title of the first segment in this chunk, if available.
     pub heading_title: Option<String>,
 }
 
+/// An intermediate document segment extracted from a [`DocumentTree`] node.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Segment {
+    /// Optional heading title.
     pub title: Option<String>,
+    /// Segment body text.
     pub content: String,
+    /// Heading depth (`>= 1`).
     pub level: u32,
+    /// Starting byte offset.
     pub start_offset: usize,
+    /// Ending byte offset.
     pub end_offset: usize,
 }
 
+impl Segment {
+    /// Creates a new [`Segment`].
+    pub fn new(
+        title: Option<String>,
+        content: impl Into<String>,
+        level: u32,
+        start_offset: usize,
+        end_offset: usize,
+    ) -> Self {
+        Self {
+            title,
+            content: content.into(),
+            level,
+            start_offset,
+            end_offset,
+        }
+    }
+}
+
+/// Splits a [`DocumentTree`] into chunks at structural and optional semantic entropy peaks.
+///
+/// # Examples
+///
+/// ```
+/// use docindex::{Chunker, MarkdownParser};
+///
+/// let tree = MarkdownParser::parse("# Section 1\n\nBody text here.\n").unwrap();
+/// let chunks = Chunker::new(50).chunk(&tree);
+/// assert_eq!(chunks.len(), 1);
+/// ```
+#[non_exhaustive]
+#[derive(Debug, Clone)]
 pub struct Chunker {
+    /// Minimum chunk length in bytes below which a chunk is merged into the preceding chunk.
     pub min_chunk_size: usize,
+    /// Weight for heading-level transition entropy.
     pub alpha: f32,
+    /// Weight for segment-length deviation entropy.
     pub beta: f32,
+    /// Weight for embedding cosine discontinuity (`0.0` disables semantic weighting).
     pub gamma: f32,
 }
 
 impl Chunker {
-    pub fn new(min_chunk_size: usize) -> Self {
+    /// Creates a structural-only chunker (`alpha = 0.7`, `beta = 0.3`, `gamma = 0.0`).
+    pub const fn new(min_chunk_size: usize) -> Self {
         Self {
             min_chunk_size,
             alpha: 0.7,
@@ -35,7 +89,8 @@ impl Chunker {
         }
     }
 
-    pub fn with_semantic(min_chunk_size: usize, gamma: f32) -> Self {
+    /// Creates a hybrid structural + semantic chunker (`alpha = 0.5`, `beta = 0.2`, `gamma`).
+    pub const fn with_semantic(min_chunk_size: usize, gamma: f32) -> Self {
         Self {
             min_chunk_size,
             alpha: 0.5,
@@ -44,29 +99,12 @@ impl Chunker {
         }
     }
 
+    /// Splits `tree` into chunks using structural entropy only.
     pub fn chunk(&self, tree: &DocumentTree) -> Vec<Chunk> {
-        let segments = collect_segments(tree);
-        if segments.is_empty() {
-            return vec![];
-        }
-        if segments.len() == 1 {
-            let s = &segments[0];
-            return vec![Chunk {
-                content: s.content.clone(),
-                start_offset: s.start_offset,
-                end_offset: s.end_offset,
-                heading_level: Some(s.level),
-                heading_title: s.title.clone(),
-            }];
-        }
-
-        let entropies = self.structural_entropy_with_embeddings(&segments, None);
-        let split_points = detect_peaks(&entropies);
-
-        let raw_chunks = split_at_points(&segments, &split_points);
-        merge_small_chunks(raw_chunks, self.min_chunk_size)
+        self.chunk_with_embeddings(tree, None)
     }
 
+    /// Splits `tree` into chunks using structural entropy and optional per-segment embeddings.
     pub fn chunk_with_embeddings(
         &self,
         tree: &DocumentTree,
@@ -74,17 +112,10 @@ impl Chunker {
     ) -> Vec<Chunk> {
         let segments = collect_segments(tree);
         if segments.is_empty() {
-            return vec![];
+            return Vec::new();
         }
         if segments.len() == 1 {
-            let s = &segments[0];
-            return vec![Chunk {
-                content: s.content.clone(),
-                start_offset: s.start_offset,
-                end_offset: s.end_offset,
-                heading_level: Some(s.level),
-                heading_title: s.title.clone(),
-            }];
+            return vec![segments_to_chunk(&segments)];
         }
 
         let entropies = self.structural_entropy_with_embeddings(&segments, embeddings);
@@ -94,24 +125,31 @@ impl Chunker {
         merge_small_chunks(raw_chunks, self.min_chunk_size)
     }
 
+    /// Computes structural boundary entropy for each segment in `segments`.
     pub fn structural_entropy(&self, segments: &[Segment]) -> Vec<f32> {
         self.structural_entropy_with_embeddings(segments, None)
     }
 
+    /// Computes combined structural and (when `gamma > 0.0` and `embeddings` are provided)
+    /// semantic boundary entropy for each segment in `segments`.
+    #[allow(clippy::cast_precision_loss)]
     pub fn structural_entropy_with_embeddings(
         &self,
         segments: &[Segment],
         embeddings: Option<&[Vec<f32>]>,
     ) -> Vec<f32> {
-        let lengths: Vec<f32> = segments.iter().map(|s| s.content.len() as f32).collect();
-        let mean_len = lengths.iter().sum::<f32>() / lengths.len() as f32;
-        let variance =
-            lengths.iter().map(|l| (l - mean_len).powi(2)).sum::<f32>() / lengths.len() as f32;
-        let std_len = variance.sqrt().max(1.0);
+        if segments.is_empty() {
+            return Vec::new();
+        }
 
         let n = segments.len();
-        let mut entropies = vec![0.0f32; n];
+        let n_f32 = n as f32;
+        let lengths: Vec<f32> = segments.iter().map(|s| s.content.len() as f32).collect();
+        let mean_len = lengths.iter().sum::<f32>() / n_f32;
+        let variance = lengths.iter().map(|l| (l - mean_len).powi(2)).sum::<f32>() / n_f32;
+        let std_len = variance.sqrt().max(1.0);
 
+        let mut entropies = Vec::with_capacity(n);
         for i in 0..n {
             let w_heading = if i == 0 {
                 0.0
@@ -124,7 +162,7 @@ impl Chunker {
             } else {
                 0.0
             };
-            entropies[i] = self.alpha * w_heading + self.beta * w_length + self.gamma * w_semantic;
+            entropies.push(self.alpha * w_heading + self.beta * w_length + self.gamma * w_semantic);
         }
 
         entropies
@@ -132,28 +170,21 @@ impl Chunker {
 }
 
 fn compute_semantic_weight(i: usize, embeddings: Option<&[Vec<f32>]>) -> f32 {
-    let embs = match embeddings {
-        Some(e) if i > 0 && i < e.len() => e,
-        _ => return 0.0,
+    let Some(embs) = embeddings else {
+        return 0.0;
     };
-    1.0 - cosine_similarity(&embs[i - 1], &embs[i])
-}
-
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let norm_a = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let norm_b = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if norm_a < 1e-10 || norm_b < 1e-10 {
+    if i == 0 || i >= embs.len() {
         return 0.0;
     }
-    (dot / (norm_a * norm_b)).clamp(-1.0, 1.0)
+    1.0 - cosine_similarity(&embs[i - 1], &embs[i]).clamp(-1.0, 1.0)
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn heading_weight(prev_level: u32, curr_level: u32) -> f32 {
     if prev_level == curr_level {
         0.0
     } else {
-        let delta = (prev_level as i32 - curr_level as i32).unsigned_abs();
+        let delta = prev_level.abs_diff(curr_level);
         (delta as f32 / 6.0).min(1.0)
     }
 }
@@ -172,18 +203,21 @@ fn collect_segments(tree: &DocumentTree) -> Vec<Segment> {
         .collect()
 }
 
+#[allow(clippy::cast_precision_loss)]
 fn detect_peaks(entropies: &[f32]) -> Vec<usize> {
     if entropies.len() < 3 {
-        return vec![];
+        return Vec::new();
     }
-    let mean = entropies.iter().sum::<f32>() / entropies.len() as f32;
-    let variance =
-        entropies.iter().map(|e| (e - mean).powi(2)).sum::<f32>() / entropies.len() as f32;
-    let std = variance.sqrt();
-    let threshold = mean + 0.5 * std;
+    let n = entropies.len() as f32;
+    let mean = entropies.iter().sum::<f32>() / n;
+    let variance = entropies.iter().map(|e| (e - mean).powi(2)).sum::<f32>() / n;
+    let threshold = mean + 0.5 * variance.sqrt();
 
-    let mut peaks = vec![];
-    for i in 1..entropies.len() - 1 {
+    let mut peaks = Vec::new();
+    if entropies[0] > threshold {
+        peaks.push(0);
+    }
+    for i in 1..(entropies.len() - 1) {
         if entropies[i] > threshold
             && entropies[i] > entropies[i - 1]
             && entropies[i] > entropies[i + 1]
@@ -191,49 +225,27 @@ fn detect_peaks(entropies: &[f32]) -> Vec<usize> {
             peaks.push(i);
         }
     }
-    // Also check edges: first and last
-    if entropies[0] > threshold {
-        peaks.insert(0, 0);
-    }
     let last = entropies.len() - 1;
-    if entropies[last] > threshold && !peaks.contains(&last) {
+    if entropies[last] > threshold {
         peaks.push(last);
     }
-    peaks.sort_unstable();
-    peaks.dedup();
     peaks
 }
 
 fn split_at_points(segments: &[Segment], split_points: &[usize]) -> Vec<Chunk> {
     if split_points.is_empty() {
-        let combined_content = segments
-            .iter()
-            .map(|s| s.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let start = segments.first().map(|s| s.start_offset).unwrap_or(0);
-        let end = segments.last().map(|s| s.end_offset).unwrap_or(0);
-        let first = segments.first();
-        return vec![Chunk {
-            content: combined_content,
-            start_offset: start,
-            end_offset: end,
-            heading_level: first.map(|s| s.level),
-            heading_title: first.and_then(|s| s.title.clone()),
-        }];
+        return vec![segments_to_chunk(segments)];
     }
 
-    let mut chunks = vec![];
+    let mut chunks = Vec::with_capacity(split_points.len() + 1);
     let mut group_start = 0usize;
 
     for &peak in split_points {
         if peak > group_start {
-            let group = &segments[group_start..peak];
-            chunks.push(segments_to_chunk(group));
+            chunks.push(segments_to_chunk(&segments[group_start..peak]));
         }
         group_start = peak;
     }
-    // Remaining
     if group_start < segments.len() {
         chunks.push(segments_to_chunk(&segments[group_start..]));
     }
@@ -242,34 +254,39 @@ fn split_at_points(segments: &[Segment], split_points: &[usize]) -> Vec<Chunk> {
 }
 
 fn segments_to_chunk(segments: &[Segment]) -> Chunk {
-    let content = segments
-        .iter()
-        .map(|s| s.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let start = segments.first().map(|s| s.start_offset).unwrap_or(0);
-    let end = segments.last().map(|s| s.end_offset).unwrap_or(0);
+    let total_len: usize = segments.iter().map(|s| s.content.len()).sum::<usize>()
+        + segments.len().saturating_sub(1) * 2;
+    let mut content = String::with_capacity(total_len);
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx > 0 {
+            content.push_str("\n\n");
+        }
+        content.push_str(&seg.content);
+    }
+
     let first = segments.first();
     Chunk {
         content,
-        start_offset: start,
-        end_offset: end,
+        start_offset: first.map_or(0, |s| s.start_offset),
+        end_offset: segments.last().map_or(0, |s| s.end_offset),
         heading_level: first.map(|s| s.level),
         heading_title: first.and_then(|s| s.title.clone()),
     }
 }
 
-fn merge_small_chunks(mut chunks: Vec<Chunk>, min_size: usize) -> Vec<Chunk> {
-    if chunks.is_empty() {
-        return chunks;
-    }
-    let mut result: Vec<Chunk> = Vec::with_capacity(chunks.len());
-    result.push(chunks.remove(0));
+fn merge_small_chunks(chunks: Vec<Chunk>, min_size: usize) -> Vec<Chunk> {
+    let mut iter = chunks.into_iter();
+    let Some(first) = iter.next() else {
+        return Vec::new();
+    };
 
-    for chunk in chunks {
-        let is_small = chunk.content.len() < min_size;
-        if is_small && !result.is_empty() {
-            let prev = result.last_mut().unwrap();
+    let mut result = Vec::with_capacity(iter.len() + 1);
+    result.push(first);
+
+    for chunk in iter {
+        if chunk.content.len() < min_size
+            && let Some(prev) = result.last_mut()
+        {
             if !prev.content.is_empty() {
                 prev.content.push_str("\n\n");
             }

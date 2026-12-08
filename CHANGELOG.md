@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed (Library API)
+- Migrated crate to Rust edition 2024 (`rust-version = "1.92"`) with `rust-toolchain.toml`, `clippy.toml`, and workspace lints (`unsafe_code = "forbid"`, `clippy::pedantic`, and `unwrap_used`/`expect_used`/`panic` denied in non-test code).
+- Replaced `anyhow::Error` across all library modules with typed `docindex::Error` (`thiserror`) and `docindex::ErrorCode`; eliminated stringly-typed CLI error classification and `"already v2"` matching.
+- Introduced strongly typed domain primitives (transparent JSON wire format preserved): `DocId`, `NodeId`, `NodeType`, `WatchAction`, `ValidatedQuery`, `SafePath`, `SchemaCommand`, `RepackResult`, and `QuantizedVector`; marked public enums and extensible structs `#[non_exhaustive]` with constructors.
+- Switched `DocumentMeta::source_type` and `IndexResult::source_type` from `String` to `SourceType`, `NodeRecord::node_type` from `String` to `NodeType`, `process_watch_event` return type from `Option<String>` to `Option<WatchAction>`, `DocumentTree::root` to return `Option<&DocumentNode>`, `repack_vectors` to return `RepackResult`, and `quant::sq_encode`/`sq_decode` to use `u8` (`QuantizedVector`) directly.
+- Removed unused unsafe `Store::mmap_mut` method and dropped the `memmap2`, `bytemuck`, and `anyhow` direct dependencies; narrowed `tokio`, `axum`, and `nalgebra` feature sets.
+- Added `DocumentTree::to_node_records`, `Store::get_all_documents_with_mtime`, `api::fuse_rrf`, `index::search::tree_traversal_search_with_vectors`, `index::search::cosine_similarity`, `OrtProvider::resolve_model_path`, `OrtProvider::model_exists`, and `MlxProvider::with_timeout`.
+
+### Performance
+- Implemented dual `n × n` Gram matrix PCA when `n < d`, cutting `pca_reduce(100×768 → 20)` and RAPTOR test suite execution by orders of magnitude.
+- Precomputed per-cluster GMM EM constants and reused flat scratch buffers to eliminate per-point heap allocations.
+- Wrapped SQLite node/summary writes and document deletion in atomic transactions with `prepare_cached` statements and added an index on `nodes(vector_offset)`.
+- Eliminated N+1 SQLite queries in `sync_dir` / `bulk_index` and N+1 `vectors.bin` reloads in multi-document `SearchStrategy::Tree` search; reduced `build_tree_json` from `O(N²)` to `O(N)`.
+- Switched vector storage to buffered safe I/O with reusable quantization scratch buffers and direct decode-into-buffer loading.
+
+### Fixed
+- Offloaded blocking SQLite/parsing/embedding work inside `docindex watch` onto `tokio::task::spawn_blocking`.
+- Added default 60 s HTTP timeout on `MlxProvider` and graceful Ctrl-C shutdown on `serve_http`.
+- Eliminated a latent slice-alignment panic (`bytemuck::cast_slice` on `Vec<u8>`) in `repack_vectors`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

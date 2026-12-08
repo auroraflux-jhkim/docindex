@@ -4,7 +4,7 @@ Contributions are welcome! Please keep changes focused, well-tested, and consist
 
 ## Prerequisites
 
-- Rust 1.92+ (edition 2021)
+- Rust 1.92+ (edition 2024; `rust-toolchain.toml` selects `stable` with `rustfmt` and `clippy`)
 - Optional: [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) for checking dependency licenses and advisories
 
 ## Local Development Checks
@@ -15,13 +15,15 @@ Before opening a pull request, run the same checks enforced by CI:
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --doc
 cargo deny check
+cargo audit
 ```
 
 Notes on tests:
 - Embedding tests that require `nomic-embed-text-v1.5` skip automatically if the model is not installed at `~/.docindex/models/nomic-embed-text-v1.5`.
 - Tests requiring a local `mlx_lm.server` are marked `#[ignore]`.
-- Debug-mode PCA tests compute a 768x768 eigendecomposition and take a few minutes total; `cargo test --release` runs significantly faster during iteration.
+- `Cargo.toml` enforces `unsafe_code = "forbid"`, `clippy::pedantic`, and denies `unwrap_used`/`expect_used`/`panic` in non-test code (tests are exempted via `clippy.toml`).
 
 ## Pull Request Expectations
 

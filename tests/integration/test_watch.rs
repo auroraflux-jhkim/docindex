@@ -3,10 +3,11 @@
 
 #[cfg(test)]
 mod tests {
-    use docindex::{process_watch_event, Store};
-    use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
-    use notify::EventKind;
     use std::io::Write;
+
+    use docindex::{Store, WatchAction, process_watch_event};
+    use notify::EventKind;
+    use notify::event::{CreateKind, DataChange, ModifyKind, RemoveKind};
     use tempfile::TempDir;
 
     fn make_store(dir: &TempDir) -> Store {
@@ -36,11 +37,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(result, Some("indexed".to_string()));
-        assert!(store
-            .get_document_by_path(&md_path.to_string_lossy())
-            .unwrap()
-            .is_some());
+        assert_eq!(result, Some(WatchAction::Indexed));
+        assert!(
+            store
+                .get_document_by_path(&md_path.to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
     }
 
     // DoD #3: Detect file modification -> re-index
@@ -53,7 +56,6 @@ mod tests {
 
         let mut store = make_store(&db_dir);
 
-        // Index first on create event
         process_watch_event(
             &md_path,
             EventKind::Create(CreateKind::File),
@@ -68,10 +70,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Update file content
         write_md(&md_path, "# Modified\nModified content.");
 
-        // Handle modify event
         let result = process_watch_event(
             &md_path,
             EventKind::Modify(ModifyKind::Data(DataChange::Content)),
@@ -81,9 +81,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(result, Some("indexed".to_string()));
+        assert_eq!(result, Some(WatchAction::Indexed));
 
-        // Document must remain queryable by path after re-indexing
         assert!(
             store
                 .get_document_by_path(&md_path.to_string_lossy())
@@ -92,13 +91,12 @@ mod tests {
             "document should exist in DB after modify re-index"
         );
 
-        // Verify updated content is reflected in FTS index
         let fts_results = store.search_fts("Modified", 20).unwrap();
         assert!(
             !fts_results.is_empty(),
             "modified content should be indexed in FTS"
         );
-        let _ = first_doc_id; // used above
+        let _ = first_doc_id;
     }
 
     // DoD #3: Detect file deletion -> remove from DB
@@ -111,7 +109,6 @@ mod tests {
 
         let mut store = make_store(&db_dir);
 
-        // Index first
         process_watch_event(
             &md_path,
             EventKind::Create(CreateKind::File),
@@ -121,15 +118,15 @@ mod tests {
         )
         .unwrap();
 
-        assert!(store
-            .get_document_by_path(&md_path.to_string_lossy())
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get_document_by_path(&md_path.to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
 
-        // Delete file from disk
         std::fs::remove_file(&md_path).unwrap();
 
-        // Handle remove event
         let result = process_watch_event(
             &md_path,
             EventKind::Remove(RemoveKind::File),
@@ -139,11 +136,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(result, Some("removed".to_string()));
-        assert!(store
-            .get_document_by_path(&md_path.to_string_lossy())
-            .unwrap()
-            .is_none());
+        assert_eq!(result, Some(WatchAction::Removed));
+        assert!(
+            store
+                .get_document_by_path(&md_path.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
     }
 
     // DoD #3: Ignore non-target files (such as .txt)
@@ -165,12 +164,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(result, None, ".txt files should be ignored");
-        assert!(store
-            .get_document_by_path(&txt_path.to_string_lossy())
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_document_by_path(&txt_path.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
     }
-
-    // Review Checklist (Intent DoD):
-    // - [x] watch coalesces duplicate events using a 500ms debouncer (in cmd_watch)
 }

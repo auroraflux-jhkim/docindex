@@ -98,12 +98,7 @@ fn test_embed_empty_text() {
         return;
     };
     // Empty string should not panic — either return a vector or an error
-    match provider.embed(&[""]) {
-        Ok(vecs) => {
-            assert_eq!(vecs.len(), 1, "expected 1 result for empty input");
-        }
-        Err(_) => {
-            // Error is acceptable — just must not panic
-        }
+    if let Ok(vecs) = provider.embed(&[""]) {
+        assert_eq!(vecs.len(), 1, "expected 1 result for empty input");
     }
 }

@@ -1,10 +1,12 @@
-// DoD #9: SQLite + mmap store integrity
+#![allow(clippy::cast_precision_loss)]
+// DoD #9: SQLite + quantized vector store integrity
 // Verify: cargo test --test test_store
 // Expect: save -> load -> vector round-trip matches within quantization precision
 
 #[cfg(test)]
 mod tests {
     use docindex::store::{DocumentMeta, NodeRecord, Store};
+    use docindex::{DocId, Error, NodeId, NodeType, SourceType};
     use tempfile::TempDir;
 
     fn make_store() -> (TempDir, Store) {
@@ -14,56 +16,44 @@ mod tests {
     }
 
     fn sample_doc() -> DocumentMeta {
-        DocumentMeta {
-            path: "/tmp/test.md".to_string(),
-            title: Some("Test Document".to_string()),
-            source_type: "markdown".to_string(),
-            chunk_count: 3,
-            file_mtime: 0,
-        }
+        DocumentMeta::new(
+            "/tmp/test.md",
+            Some("Test Document".to_string()),
+            SourceType::Markdown,
+            3,
+            0,
+        )
     }
 
-    fn sample_nodes(doc_id: i64) -> Vec<NodeRecord> {
+    fn sample_nodes(doc_id: DocId) -> Vec<NodeRecord> {
         vec![
-            NodeRecord {
-                id: 0,
+            NodeRecord::new(
+                NodeId::new(0),
                 doc_id,
-                parent_id: None,
-                level: 0,
-                node_type: "root".to_string(),
-                title: Some("Root".to_string()),
-                content: "root content".to_string(),
-                start_offset: 0,
-                end_offset: 100,
-                vector_offset: None,
-                vector_dim: 768,
-            },
-            NodeRecord {
-                id: 1,
+                None,
+                0,
+                NodeType::Root,
+                Some("Root".to_string()),
+                "root content",
+            ),
+            NodeRecord::new(
+                NodeId::new(1),
                 doc_id,
-                parent_id: Some(0),
-                level: 1,
-                node_type: "section".to_string(),
-                title: Some("Section A".to_string()),
-                content: "section a content".to_string(),
-                start_offset: 0,
-                end_offset: 50,
-                vector_offset: None,
-                vector_dim: 768,
-            },
-            NodeRecord {
-                id: 2,
+                Some(NodeId::new(0)),
+                1,
+                NodeType::Section,
+                Some("Section A".to_string()),
+                "section a content",
+            ),
+            NodeRecord::new(
+                NodeId::new(2),
                 doc_id,
-                parent_id: Some(0),
-                level: 1,
-                node_type: "section".to_string(),
-                title: Some("Section B".to_string()),
-                content: "section b content".to_string(),
-                start_offset: 50,
-                end_offset: 100,
-                vector_offset: None,
-                vector_dim: 768,
-            },
+                Some(NodeId::new(0)),
+                1,
+                NodeType::Section,
+                Some("Section B".to_string()),
+                "section b content",
+            ),
         ]
     }
 
@@ -71,7 +61,7 @@ mod tests {
     fn test_store_save_document() {
         let (_dir, store) = make_store();
         let doc_id = store.save_document(&sample_doc()).unwrap();
-        assert!(doc_id > 0, "doc_id should be positive, got {doc_id}");
+        assert!(doc_id.get() > 0, "doc_id should be positive, got {doc_id}");
     }
 
     #[test]
@@ -84,7 +74,6 @@ mod tests {
         let tree = store.get_tree(doc_id).unwrap();
         assert_eq!(tree.len(), 3, "should have 3 nodes, got {}", tree.len());
 
-        // Verify parent-child relationships are preserved
         let root = tree.iter().find(|n| n.level == 0).unwrap();
         let children: Vec<_> = tree
             .iter()
@@ -116,7 +105,6 @@ mod tests {
     fn test_store_vector_precision() {
         let (_dir, mut store) = make_store();
 
-        // v2 SQ format: values are quantized to i8, so we check cosine similarity ≥ 0.999
         let original: Vec<f32> = (0..768).map(|i| i as f32 * 0.001_337).collect();
         store
             .append_vectors(std::slice::from_ref(&original))
@@ -125,18 +113,7 @@ mod tests {
         let loaded = store.load_all_vectors().unwrap();
         assert_eq!(loaded.len(), 768);
 
-        let dot: f32 = original
-            .iter()
-            .zip(loaded.iter())
-            .map(|(&a, &b)| a * b)
-            .sum();
-        let norm_a: f32 = original.iter().map(|&a| a * a).sum::<f32>().sqrt();
-        let norm_b: f32 = loaded.iter().map(|&b| b * b).sum::<f32>().sqrt();
-        let cosine = if norm_a > 1e-10 && norm_b > 1e-10 {
-            dot / (norm_a * norm_b)
-        } else {
-            0.0
-        };
+        let cosine = docindex::index::cosine_similarity(&original, &loaded);
         assert!(
             cosine >= 0.999,
             "v2 SQ roundtrip cosine {cosine:.6} < 0.999"
@@ -160,25 +137,24 @@ mod tests {
     fn test_store_duplicate_path() {
         let (_dir, store) = make_store();
 
-        let doc = DocumentMeta {
-            path: "/tmp/same_path.md".to_string(),
-            title: Some("First Title".to_string()),
-            source_type: "markdown".to_string(),
-            chunk_count: 1,
-            file_mtime: 0,
-        };
+        let doc = DocumentMeta::new(
+            "/tmp/same_path.md",
+            Some("First Title".to_string()),
+            SourceType::Markdown,
+            1,
+            0,
+        );
         let id1 = store.save_document(&doc).unwrap();
 
-        let doc_updated = DocumentMeta {
-            path: "/tmp/same_path.md".to_string(),
-            title: Some("Updated Title".to_string()),
-            source_type: "markdown".to_string(),
-            chunk_count: 2,
-            file_mtime: 0,
-        };
+        let doc_updated = DocumentMeta::new(
+            "/tmp/same_path.md",
+            Some("Updated Title".to_string()),
+            SourceType::Markdown,
+            2,
+            0,
+        );
         let id2 = store.save_document(&doc_updated).unwrap();
 
-        // Same path should resolve to same id (upsert)
         assert_eq!(id1, id2, "duplicate path should update, not insert new row");
     }
 
@@ -198,18 +174,16 @@ mod tests {
 
     #[test]
     fn test_repack_v1_to_v2() {
-        // Create a v1 (raw f32) vectors.bin manually
         let dir = TempDir::new().unwrap();
         let vec_path = dir.path().join("vectors.bin");
         let dim = 768usize;
 
-        // Write 10 random f32 vectors as raw v1
         let mut rng_state: u32 = 42;
         let mut vectors: Vec<Vec<f32>> = Vec::new();
         for _ in 0..10 {
             let v: Vec<f32> = (0..dim)
                 .map(|_| {
-                    rng_state = rng_state.wrapping_mul(1103515245).wrapping_add(12345);
+                    rng_state = rng_state.wrapping_mul(1_103_515_245).wrapping_add(12345);
                     (rng_state as f32 / u32::MAX as f32) * 2.0 - 1.0
                 })
                 .collect();
@@ -226,41 +200,54 @@ mod tests {
         }
         let original_size = std::fs::metadata(&vec_path).unwrap().len();
 
-        // Also need index.db for Store to work
         let _store = Store::open(dir.path()).unwrap();
 
-        // Repack
-        let (count, saved) = docindex::store::repack_vectors(dir.path(), dim).unwrap();
-        assert_eq!(count, 10);
-        assert!(saved > 0);
+        let repacked = docindex::store::repack_vectors(dir.path(), dim).unwrap();
+        assert_eq!(repacked.vectors, 10);
+        assert!(repacked.saved_bytes > 0);
 
-        // Verify backup exists
         let bak_path = dir.path().join("vectors.bin.bak");
         assert!(bak_path.exists());
         assert_eq!(std::fs::metadata(&bak_path).unwrap().len(), original_size);
 
-        // Verify v2 file is loadable and cosine ≥ 0.999
         let store = Store::open(dir.path()).unwrap();
         let loaded = store.load_all_vectors().unwrap();
         assert_eq!(loaded.len(), 10 * dim);
 
-        for i in 0..10 {
-            let orig = &vectors[i];
+        for (i, orig) in vectors.iter().enumerate() {
             let decoded = &loaded[i * dim..(i + 1) * dim];
-            let dot: f32 = orig.iter().zip(decoded).map(|(a, b)| a * b).sum();
-            let norm_a: f32 = orig.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let norm_b: f32 = decoded.iter().map(|x| x * x).sum::<f32>().sqrt();
-            let cosine = dot / (norm_a * norm_b + 1e-10);
-            assert!(cosine >= 0.999, "vector {} cosine={}", i, cosine);
+            let cosine = docindex::index::cosine_similarity(orig, decoded);
+            assert!(cosine >= 0.999, "vector {i} cosine={cosine}");
         }
     }
 
     #[test]
     fn test_repack_already_v2() {
         let (dir, _store) = make_store();
-        // Store creates v2 by default, so repack should fail
         let result = docindex::store::repack_vectors(dir.path(), 768);
-        assert!(result.is_err());
+        assert!(matches!(result, Err(Error::AlreadyRepacked)));
         assert!(result.unwrap_err().to_string().contains("already v2"));
+    }
+
+    #[test]
+    fn test_get_all_documents_with_mtime() {
+        let (_dir, store) = make_store();
+        let id1 = store
+            .save_document(&DocumentMeta::new(
+                "/a.md",
+                None,
+                SourceType::Markdown,
+                1,
+                111,
+            ))
+            .unwrap();
+        let id2 = store
+            .save_document(&DocumentMeta::new("/b.pdf", None, SourceType::Pdf, 2, 222))
+            .unwrap();
+
+        let docs = store.get_all_documents_with_mtime().unwrap();
+        assert_eq!(docs.len(), 2);
+        assert!(docs.iter().any(|d| d.id == id1 && d.file_mtime == 111));
+        assert!(docs.iter().any(|d| d.id == id2 && d.file_mtime == 222));
     }
 }

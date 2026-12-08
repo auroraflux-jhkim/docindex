@@ -26,7 +26,7 @@ Flat chunk search loses the structure of long documents. `docindex` parses Markd
 
 ## Install
 
-Requires Rust 1.92+ (edition 2021, verified in CI on `1.92.0`).
+Requires Rust 1.92+ (edition 2024, verified in CI on `1.92.0`; development toolchain pinned to `stable` with `rustfmt` and `clippy` via `rust-toolchain.toml`).
 
 ```bash
 cargo install --path .
@@ -130,6 +130,7 @@ Architecture Decision Records and specifications are in [`docs/adr/`](docs/adr/)
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --doc
 cargo deny check
 cargo audit
 ```

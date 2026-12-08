@@ -9,33 +9,32 @@
 //! Run: `cargo run --example poc_embed -- <model_dir>`
 //! Model download: `hf download nomic-ai/nomic-embed-text-v1.5 onnx/model.onnx tokenizer.json --local-dir ~/.docindex/models/nomic-embed-text-v1.5`
 
-use docindex::EmbedProvider;
 use std::path::PathBuf;
 use std::time::Instant;
 
-fn main() -> anyhow::Result<()> {
-    let model_dir = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
+use docindex::{DEFAULT_VECTOR_DIM, EmbedProvider, OrtProvider};
+
+fn main() -> docindex::Result<()> {
+    let model_dir = std::env::args().nth(1).map_or_else(
+        || {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
             PathBuf::from(home).join(".docindex/models/nomic-embed-text-v1.5")
-        });
+        },
+        PathBuf::from,
+    );
 
     println!("=== POC-1: ort + nomic-embed ONNX ===");
     println!("Model dir: {}", model_dir.display());
 
-    // Check model files exist (support both flat and HF layout)
-    let model_path = if model_dir.join("onnx/model.onnx").exists() {
-        model_dir.join("onnx/model.onnx")
-    } else {
-        model_dir.join("model.onnx")
-    };
+    let model_path = OrtProvider::resolve_model_path(&model_dir);
     let tokenizer_path = model_dir.join("tokenizer.json");
 
     if !model_path.exists() {
         eprintln!("ERROR: model.onnx not found at {}", model_path.display());
-        eprintln!("Download: hf download nomic-ai/nomic-embed-text-v1.5 onnx/model.onnx tokenizer.json --local-dir {}", model_dir.display());
+        eprintln!(
+            "Download: hf download nomic-ai/nomic-embed-text-v1.5 onnx/model.onnx tokenizer.json --local-dir {}",
+            model_dir.display()
+        );
         std::process::exit(1);
     }
     if !tokenizer_path.exists() {
@@ -49,11 +48,10 @@ fn main() -> anyhow::Result<()> {
     // Test 1: Model loading
     println!("\n[1/4] Loading model...");
     let start = Instant::now();
-    let mut provider = docindex::OrtProvider::new(&model_dir)?;
+    let mut provider = OrtProvider::new(&model_dir)?;
     let load_ms = start.elapsed().as_millis();
     println!(
-        "  Loaded in {}ms (target: <3000ms) {}",
-        load_ms,
+        "  Loaded in {load_ms}ms (target: <3000ms) {}",
         if load_ms < 3000 { "PASS" } else { "FAIL" }
     );
     println!("  Inputs: {}", provider.input_count());
@@ -66,11 +64,15 @@ fn main() -> anyhow::Result<()> {
         "The attention mechanism allows the model to focus on relevant parts of the input.",
     ])?;
     let single_ms = start.elapsed().as_millis();
-    println!("  Vector dim: {} (expected: 768)", result[0].len());
-    println!("  Time: {}ms", single_ms);
+    let first_vec = result.first().map_or(&[][..], Vec::as_slice);
+    println!(
+        "  Vector dim: {} (expected: {DEFAULT_VECTOR_DIM})",
+        first_vec.len()
+    );
+    println!("  Time: {single_ms}ms");
     println!(
         "  First 5 values: {:?}",
-        &result[0][..5.min(result[0].len())]
+        &first_vec[..5.min(first_vec.len())]
     );
 
     // Test 3: Batch embedding (32 texts)
@@ -89,8 +91,7 @@ fn main() -> anyhow::Result<()> {
     let batch_ms = start.elapsed().as_millis();
     println!("  Vectors: {} (expected: 32)", batch_result.len());
     println!(
-        "  Time: {}ms (target: <100ms per text) {}",
-        batch_ms,
+        "  Time: {batch_ms}ms (target: <100ms per text) {}",
         if batch_ms < 3200 { "PASS" } else { "SLOW" }
     );
 
@@ -105,20 +106,20 @@ fn main() -> anyhow::Result<()> {
         .map(|(a, b)| (a - b).abs())
         .sum();
     println!(
-        "  L1 diff: {} (expected: 0.0) {}",
-        diff,
+        "  L1 diff: {diff} (expected: 0.0) {}",
         if diff == 0.0 { "PASS" } else { "FAIL" }
     );
 
     // Summary
     println!("\n=== Summary ===");
-    println!("  Model load: {}ms", load_ms);
-    println!("  Single embed: {}ms", single_ms);
-    println!("  Batch (32): {}ms", batch_ms);
+    println!("  Model load: {load_ms}ms");
+    println!("  Single embed: {single_ms}ms");
+    println!("  Batch (32): {batch_ms}ms");
     println!("  Deterministic: {}", diff == 0.0);
     println!("  Dimension: {}", provider.dim());
 
-    let all_pass = load_ms < 3000 && batch_ms < 3200 && diff == 0.0 && provider.dim() == 768;
+    let all_pass =
+        load_ms < 3000 && batch_ms < 3200 && diff == 0.0 && provider.dim() == DEFAULT_VECTOR_DIM;
     if all_pass {
         println!("\n  POC-1: ALL PASS");
     } else {

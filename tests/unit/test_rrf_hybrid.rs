@@ -4,62 +4,55 @@
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use docindex::api::{fuse_rrf, search_query};
+    use docindex::index::SearchStrategy;
     use docindex::store::{DocumentMeta, NodeRecord, Store};
+    use docindex::{NodeId, NodeType, SourceType};
     use tempfile::TempDir;
 
     fn make_store_with_fts_nodes() -> (TempDir, Store) {
         let dir = TempDir::new().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let doc_id = store
-            .save_document(&DocumentMeta {
-                path: "/test/rust-guide.md".to_string(),
-                title: Some("Rust Guide".to_string()),
-                source_type: "markdown".to_string(),
-                chunk_count: 3,
-                file_mtime: 0,
-            })
+            .save_document(&DocumentMeta::new(
+                "/test/rust-guide.md",
+                Some("Rust Guide".to_string()),
+                SourceType::Markdown,
+                3,
+                0,
+            ))
             .unwrap();
 
         let nodes = vec![
-            NodeRecord {
-                id: 0,
+            NodeRecord::new(
+                NodeId::new(0),
                 doc_id,
-                parent_id: None,
-                level: 0,
-                node_type: "root".to_string(),
-                title: Some("Rust Guide".to_string()),
-                content: "A comprehensive guide to Rust programming".to_string(),
-                start_offset: 0,
-                end_offset: 300,
-                vector_offset: None,
-                vector_dim: 768,
-            },
-            NodeRecord {
-                id: 1,
+                None,
+                0,
+                NodeType::Root,
+                Some("Rust Guide".to_string()),
+                "A comprehensive guide to Rust programming",
+            ),
+            NodeRecord::new(
+                NodeId::new(1),
                 doc_id,
-                parent_id: Some(0),
-                level: 1,
-                node_type: "section".to_string(),
-                title: Some("Tokio Runtime".to_string()),
-                content: "tokio is an async runtime for Rust applications".to_string(),
-                start_offset: 0,
-                end_offset: 100,
-                vector_offset: None,
-                vector_dim: 768,
-            },
-            NodeRecord {
-                id: 2,
+                Some(NodeId::new(0)),
+                1,
+                NodeType::Section,
+                Some("Tokio Runtime".to_string()),
+                "tokio is an async runtime for Rust applications",
+            ),
+            NodeRecord::new(
+                NodeId::new(2),
                 doc_id,
-                parent_id: Some(0),
-                level: 1,
-                node_type: "section".to_string(),
-                title: Some("Error Handling".to_string()),
-                content: "error handling patterns in Rust using Result and Option".to_string(),
-                start_offset: 100,
-                end_offset: 200,
-                vector_offset: None,
-                vector_dim: 768,
-            },
+                Some(NodeId::new(0)),
+                1,
+                NodeType::Section,
+                Some("Error Handling".to_string()),
+                "error handling patterns in Rust using Result and Option",
+            ),
         ];
         store.save_nodes(doc_id, &nodes).unwrap();
         (dir, store)
@@ -72,7 +65,7 @@ mod tests {
         let results = store.search_fts("tokio", 10).unwrap();
         assert!(!results.is_empty(), "should find 'tokio'");
         for (node_id, score) in &results {
-            assert!(*node_id > 0, "node_id should be positive");
+            assert!(node_id.get() > 0, "node_id should be positive");
             assert!(
                 *score > 0.0,
                 "bm25 score should be positive (negated), got {score}"
@@ -84,10 +77,8 @@ mod tests {
     #[test]
     fn test_fts_title_weight_boost() {
         let (_dir, store) = make_store_with_fts_nodes();
-        // "tokio" appears in title of node 1, "rust" appears in title of root AND content of multiple
         let results = store.search_fts("tokio", 10).unwrap();
         assert!(!results.is_empty());
-        // The node with "Tokio Runtime" title should have highest score due to title weight 5x
         let top_node_id = results[0].0;
         let node = store.get_node_by_id(top_node_id).unwrap().unwrap();
         assert!(
@@ -98,81 +89,55 @@ mod tests {
     }
 
     // DoD #2: RRF fusion — documents ranked high in both signals rank highest overall
-    // RRF score formula: 1/(60 + rank_vec) + 1/(60 + rank_fts)
-    // rank=1 in both -> 2/61 ≈ 0.0328; rank=1 in one only -> 1/61 + 1/(60 + fallback)
     #[test]
     fn test_rrf_fusion_both_signals() {
-        // Verify that ranking 1st in both signals produces the highest RRF score
-        let rrf_k = 60.0_f32;
-        let top_k = 5_usize;
-        let fallback = (top_k * 2 + 1) as f32;
+        let a = NodeId::new(1);
+        let b = NodeId::new(2);
+        let c = NodeId::new(3);
+        let d = NodeId::new(4);
 
-        // Scenario: node A -> vec rank=1, fts rank=1 / node B -> vec rank=2, fts rank=3
-        let score_a = 1.0 / (rrf_k + 1.0) + 1.0 / (rrf_k + 1.0);
-        let score_b = 1.0 / (rrf_k + 2.0) + 1.0 / (rrf_k + 3.0);
-        assert!(
-            score_a > score_b,
-            "document ranked 1 in both signals should outscore document ranked 2+3, got {score_a} <= {score_b}"
-        );
+        let fused = fuse_rrf(&[a, b, d], &[a, d, b], 5);
+        assert_eq!(fused[0].0, a, "node ranked 1 in both signals should win");
 
-        // Document C present in only one signal: vec rank=1, fts=fallback
-        let score_c_vec_only = 1.0 / (rrf_k + 1.0) + 1.0 / (rrf_k + fallback);
-        // Document D mid-ranked in both signals: vec rank=3, fts rank=2
-        let score_d_both_mid = 1.0 / (rrf_k + 3.0) + 1.0 / (rrf_k + 2.0);
-        // Consistent mid-rank across both signals beats top rank in a single signal (RRF property)
+        // Consistent mid-rank across both signals beats top rank in a single signal.
+        let fused2 = fuse_rrf(&[c, b, d], &[b, d], 5);
+        let score_c = fused2.iter().find(|&&(id, _)| id == c).unwrap().1;
+        let score_d = fused2.iter().find(|&&(id, _)| id == d).unwrap().1;
         assert!(
-            score_d_both_mid > score_c_vec_only,
-            "consistent mid-rank in both signals ({score_d_both_mid}) should beat top in one signal ({score_c_vec_only})"
+            score_d > score_c,
+            "consistent mid-rank in both signals ({score_d}) should beat top in one signal ({score_c})"
         );
     }
 
     // DoD #2: RRF — results appearing in only one signal are still included
     #[test]
     fn test_rrf_single_signal_included() {
-        let (_dir, _store) = make_store_with_fts_nodes();
-        // "tokio" is found via FTS; without vectors it is returned by FTS alone.
-        // Call store.search_fts directly to confirm positive BM25 score.
-        let fts_results = _store.search_fts("tokio", 10).unwrap();
+        let (_dir, store) = make_store_with_fts_nodes();
+        let fts_results = store.search_fts("tokio", 10).unwrap();
         assert!(!fts_results.is_empty(), "FTS should find 'tokio'");
 
-        // Fallback rank: top_k * 2 + 1 = 11 (for top_k = 5)
-        // Single-signal RRF: 1/(60 + rank_fts) + 1/(60 + 11)
-        let rrf_k = 60.0_f32;
-        let fallback = 11.0_f32;
-        let (_, fts_score) = fts_results[0];
-        assert!(fts_score > 0.0);
-
-        // Partial score must be positive
-        let partial_rrf = 1.0 / (rrf_k + fallback) + 1.0 / (rrf_k + 1.0);
+        let fts_ids: Vec<NodeId> = fts_results.iter().map(|&(id, _)| id).collect();
+        let fused = fuse_rrf(&[], &fts_ids, 5);
+        assert!(!fused.is_empty(), "FTS-only hits should survive RRF");
         assert!(
-            partial_rrf > 0.0,
-            "partial RRF score should be positive: {partial_rrf}"
+            fused[0].1 > 0.0,
+            "partial RRF score should be positive: {}",
+            fused[0].1
         );
     }
 
     // DoD #3: Without vectors, FTS5-only search passes through real BM25 scores (not hardcoded 1.0)
     #[test]
     fn test_fts_only_score_not_one() {
-        use docindex::api::search_query;
-        use docindex::index::SearchStrategy;
-        use std::path::Path;
-
-        let (_dir, _store) = make_store_with_fts_nodes();
-        // Calling search_query with a nonexistent model_dir takes the FTS-only path
+        let (dir, _store) = make_store_with_fts_nodes();
         let model_dir = Path::new("/nonexistent/model");
-        let results = search_query(
-            _dir.path(),
-            model_dir,
-            "tokio",
-            5,
-            SearchStrategy::Collapsed,
-        )
-        .unwrap();
+        let results =
+            search_query(dir.path(), model_dir, "tokio", 5, SearchStrategy::Collapsed).unwrap();
 
         assert!(!results.is_empty(), "FTS-only search should return results");
         for r in &results {
             assert!(
-                r.score != 1.0,
+                (r.score - 1.0).abs() > f32::EPSILON,
                 "FTS-only score should be real BM25 value, not 1.0; got {}",
                 r.score
             );
@@ -187,20 +152,10 @@ mod tests {
     // DoD #3: FTS5-only results are sorted descending by BM25 score
     #[test]
     fn test_fts_only_ranking() {
-        use docindex::api::search_query;
-        use docindex::index::SearchStrategy;
-        use std::path::Path;
-
-        let (_dir, _store) = make_store_with_fts_nodes();
+        let (dir, _store) = make_store_with_fts_nodes();
         let model_dir = Path::new("/nonexistent/model");
-        let results = search_query(
-            _dir.path(),
-            model_dir,
-            "rust",
-            10,
-            SearchStrategy::Collapsed,
-        )
-        .unwrap();
+        let results =
+            search_query(dir.path(), model_dir, "rust", 10, SearchStrategy::Collapsed).unwrap();
 
         assert!(
             !results.is_empty(),
@@ -209,8 +164,7 @@ mod tests {
         for i in 0..results.len().saturating_sub(1) {
             assert!(
                 results[i].score >= results[i + 1].score,
-                "FTS-only results should be sorted descending by BM25 score: \
-                 [{i}]={} >= [{}]={}",
+                "FTS-only results should be sorted descending by BM25 score: [{i}]={} >= [{}]={}",
                 results[i].score,
                 i + 1,
                 results[i + 1].score
@@ -232,15 +186,10 @@ mod tests {
     // DoD #5: search_query layer — malformed FTS query returns Ok without panicking
     #[test]
     fn test_fts_syntax_error_search_query_fallback() {
-        use docindex::api::search_query;
-        use docindex::index::SearchStrategy;
-        use std::path::Path;
-
-        let (_dir, _) = make_store_with_fts_nodes();
+        let (dir, _) = make_store_with_fts_nodes();
         let model_dir = Path::new("/nonexistent/model");
-        // Malformed query on the FTS-only path -> returns Ok without panicking
         let results = search_query(
-            _dir.path(),
+            dir.path(),
             model_dir,
             "\"unclosed quote",
             5,
@@ -255,15 +204,10 @@ mod tests {
     // DoD #2: Verify title-boosted ranking via search_query on the FTS-only path
     #[test]
     fn test_fts_only_rrf_ranking_via_search_query() {
-        use docindex::api::search_query;
-        use docindex::index::SearchStrategy;
-        use std::path::Path;
-
-        let (_dir, _) = make_store_with_fts_nodes();
+        let (dir, _) = make_store_with_fts_nodes();
         let model_dir = Path::new("/nonexistent/model");
-        // "tokio" — node with "Tokio" in the title should rank first
         let results = search_query(
-            _dir.path(),
+            dir.path(),
             model_dir,
             "tokio",
             10,
@@ -271,14 +215,10 @@ mod tests {
         )
         .unwrap();
         assert!(!results.is_empty());
-        // Node with "Tokio" in its title should be #1
         assert!(
             results[0].title.as_deref().unwrap_or("").contains("Tokio"),
             "FTS-only search_query should rank title match first, got {:?}",
             results[0].title
         );
     }
-
-    // Review Checklist:
-    // - [x] RRF k=60 matches standard Cormack et al. (SIGIR 2009) constant
 }

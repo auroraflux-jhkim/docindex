@@ -1,42 +1,167 @@
-use anyhow::Result;
+//! Vector similarity search: collapsed-tree search and EMA hierarchical tree traversal.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 
-use crate::store::Store;
+use crate::error::{Error, Result};
+use crate::store::{NodeRecord, Store};
+use crate::types::{DocId, NodeId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Strategy used for vector retrieval across the document tree.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum SearchStrategy {
+    /// Flat cosine similarity across all indexed nodes (leaves and summaries).
     #[default]
     Collapsed,
+    /// Top-down hierarchical traversal accumulating EMA path relevance scores.
     Tree,
 }
 
-impl std::str::FromStr for SearchStrategy {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_lowercase().as_str() {
-            "collapsed" => Ok(Self::Collapsed),
-            "tree" => Ok(Self::Tree),
-            _ => anyhow::bail!("unknown search strategy: {s}"),
+impl SearchStrategy {
+    /// Returns the canonical lowercase name of this strategy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Collapsed => "collapsed",
+            Self::Tree => "tree",
         }
     }
 }
 
+impl fmt::Display for SearchStrategy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SearchStrategy {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s.eq_ignore_ascii_case("collapsed") {
+            Ok(Self::Collapsed)
+        } else if s.eq_ignore_ascii_case("tree") {
+            Ok(Self::Tree)
+        } else {
+            Err(Error::InvalidSearchStrategy(s.to_string()))
+        }
+    }
+}
+
+/// Enriched search hit returned by CLI `--json`, HTTP `/search`, MCP `search`, and library APIs.
+#[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
-    pub doc_id: i64,
-    pub node_id: i64,
+    /// Owning document ID.
+    pub doc_id: DocId,
+    /// Matched node ID.
+    pub node_id: NodeId,
+    /// Node text content.
     pub content: String,
+    /// Source document file path.
     pub path: String,
+    /// Optional section or summary title.
     pub title: Option<String>,
+    /// Relevance score (RRF score in hybrid mode, BM25 in FTS-only mode, or EMA path score).
     pub score: f32,
 }
 
-/// Hierarchical tree traversal search using EMA path scores.
-/// Walks from the highest level (summaries) down to leaves, accumulating `path_score`.
+impl SearchResult {
+    /// Creates a new [`SearchResult`].
+    pub fn new(
+        doc_id: DocId,
+        node_id: NodeId,
+        content: impl Into<String>,
+        path: impl Into<String>,
+        title: Option<String>,
+        score: f32,
+    ) -> Self {
+        Self {
+            doc_id,
+            node_id,
+            content: content.into(),
+            path: path.into(),
+            title,
+            score,
+        }
+    }
+}
+
+/// Computes cosine similarity between two slices.
+///
+/// Returns `0.0` if either vector is empty, has zero norm, or if their lengths differ.
+///
+/// # Examples
+///
+/// ```
+/// use docindex::index::search::cosine_similarity;
+///
+/// assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);
+/// assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-6);
+/// ```
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let norm_a = l2_norm(a);
+    if norm_a < 1e-10 {
+        return 0.0;
+    }
+    cosine_with_precomputed_norm(a, norm_a, b)
+}
+
+fn l2_norm(v: &[f32]) -> f32 {
+    v.iter().map(|&x| x * x).sum::<f32>().sqrt()
+}
+
+fn cosine_with_precomputed_norm(query: &[f32], query_norm: f32, candidate: &[f32]) -> f32 {
+    let mut dot = 0.0_f32;
+    let mut cand_norm_sq = 0.0_f32;
+    for (&x, &y) in query.iter().zip(candidate.iter()) {
+        dot += x * y;
+        cand_norm_sq += y * y;
+    }
+    let cand_norm = cand_norm_sq.sqrt();
+    if cand_norm < 1e-10 {
+        return 0.0;
+    }
+    dot / (query_norm * cand_norm)
+}
+
+/// Hierarchical tree traversal search using EMA path relevance scores.
+///
+/// Walks from the highest level (summaries) down to level-0 leaves, accumulating
+/// `path_score = alpha * parent_score + (1 - alpha) * cosine`.
+///
+/// # Errors
+///
+/// Returns [`Error::Database`] or [`Error::Io`] if loading nodes or vectors fails.
 pub fn tree_traversal_search(
     query_vec: &[f32],
     store: &Store,
-    doc_id: i64,
+    doc_id: DocId,
+    top_k: usize,
+    alpha: f32,
+) -> Result<Vec<SearchResult>> {
+    let all_vecs = store.load_all_vectors()?;
+    tree_traversal_search_with_vectors(query_vec, store, &all_vecs, doc_id, top_k, alpha)
+}
+
+/// Like [`tree_traversal_search`], but reuses a pre-loaded `all_vecs` buffer to avoid
+/// re-reading `vectors.bin` when traversing multiple documents.
+///
+/// # Errors
+///
+/// Returns [`Error::Database`] if querying SQLite nodes or document path fails.
+pub fn tree_traversal_search_with_vectors(
+    query_vec: &[f32],
+    store: &Store,
+    all_vecs: &[f32],
+    doc_id: DocId,
     top_k: usize,
     alpha: f32,
 ) -> Result<Vec<SearchResult>> {
@@ -47,45 +172,49 @@ pub fn tree_traversal_search(
         return Ok(Vec::new());
     }
 
-    let doc_path = match store.get_document_path(doc_id)? {
-        Some(p) => p,
-        None => return Ok(Vec::new()),
+    let Some(doc_path) = store.get_document_path(doc_id)? else {
+        return Ok(Vec::new());
     };
 
-    // Load vectors once
-    let all_vecs = store.load_all_vectors()?;
-
-    // Group nodes by level: higher level = summary, level 0 = leaf
+    let query_norm = l2_norm(query_vec);
     let max_level = nodes.iter().map(|n| n.level).max().unwrap_or(0);
 
-    // Map of node_id -> accumulated path_score
-    let mut path_scores: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+    // Group node indices by level once rather than scanning all nodes per level.
+    let mut by_level: HashMap<i64, Vec<&NodeRecord>> = HashMap::new();
+    for node in &nodes {
+        by_level.entry(node.level).or_default().push(node);
+    }
 
-    // Traverse from highest level downward
+    let mut path_scores: HashMap<NodeId, f32> = HashMap::with_capacity(nodes.len());
+
     for current_level in (0..=max_level).rev() {
-        let level_nodes: Vec<&crate::store::NodeRecord> =
-            nodes.iter().filter(|n| n.level == current_level).collect();
+        let Some(level_nodes) = by_level.get(&current_level) else {
+            continue;
+        };
 
-        for node in level_nodes {
-            // Skip nodes without vectors
-            let node_vec = match node.vector_offset {
-                Some(offset) => match Store::vector_slice_from(&all_vecs, offset as usize, dim) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                },
-                None => continue,
+        for &node in level_nodes {
+            let Some(offset_raw) = node.vector_offset else {
+                continue;
+            };
+            let Ok(offset) = usize::try_from(offset_raw) else {
+                continue;
+            };
+            let Ok(node_vec) = Store::vector_slice_from(all_vecs, offset, dim) else {
+                continue;
             };
 
-            let cosine = CollapsedSearch::cosine_similarity(query_vec, node_vec);
+            let cosine = if query_norm < 1e-10 || query_vec.len() != node_vec.len() {
+                0.0
+            } else {
+                cosine_with_precomputed_norm(query_vec, query_norm, node_vec)
+            };
 
-            // Compute EMA using parent's path_score
             let parent_score = node
                 .parent_id
                 .and_then(|pid| path_scores.get(&pid).copied())
-                .unwrap_or(cosine); // root nodes start with raw cosine
+                .unwrap_or(cosine);
 
             let path_score = if node.parent_id.is_none() || current_level == max_level {
-                // Top-level or root node keeps raw cosine similarity
                 cosine
             } else {
                 alpha * parent_score + (1.0 - alpha) * cosine
@@ -95,14 +224,12 @@ pub fn tree_traversal_search(
         }
     }
 
-    // Return top_k leaf nodes sorted by path_score (preferring level 0)
-    let mut candidates: Vec<(&crate::store::NodeRecord, f32)> = nodes
+    let mut candidates: Vec<(&NodeRecord, f32)> = nodes
         .iter()
+        .filter(|n| n.level == 0)
         .filter_map(|n| path_scores.get(&n.id).map(|&s| (n, s)))
-        .filter(|(n, _)| n.level == 0) // leaves only
         .collect();
 
-    // Fall back to all nodes with vectors if no level-0 leaves exist
     if candidates.is_empty() {
         candidates = nodes
             .iter()
@@ -110,7 +237,7 @@ pub fn tree_traversal_search(
             .collect();
     }
 
-    candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
     candidates.truncate(top_k);
 
     let results = candidates
@@ -128,44 +255,68 @@ pub fn tree_traversal_search(
     Ok(results)
 }
 
+/// Collapsed-tree brute-force cosine similarity search over a flat vector array.
 pub struct CollapsedSearch;
 
 impl CollapsedSearch {
-    /// Compute cosine similarity between two equal-length vectors.
+    /// Computes cosine similarity between two equal-length vectors (returns `0.0` on mismatch
+    /// or zero-norm vectors).
     pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-        assert_eq!(a.len(), b.len(), "vectors must have equal dimension");
-        let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
-        let norm_a: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let norm_b: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm_a == 0.0 || norm_b == 0.0 {
-            return 0.0;
-        }
-        dot / (norm_a * norm_b)
+        cosine_similarity(a, b)
     }
 
-    /// Search all_vectors for the top-k most similar to query_vec.
-    /// all_vectors is a flat array of shape [n_nodes * dim].
+    /// Searches `all_vectors` (flat `[n_vectors * dim]`) for the `top_k` most similar vectors
+    /// to `query_vec`, returning `(vector_index, cosine_similarity)` sorted descending.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidVectorData`] if `query_vec.len() != dim` when `dim > 0` and
+    /// `all_vectors` is non-empty.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use docindex::CollapsedSearch;
+    ///
+    /// let all = vec![1.0_f32, 0.0, 0.0, 1.0];
+    /// let hits = CollapsedSearch::search(&[1.0, 0.0], &all, 2, 1).unwrap();
+    /// assert_eq!(hits[0].0, 0);
+    /// ```
     pub fn search(
         query_vec: &[f32],
         all_vectors: &[f32],
         dim: usize,
         top_k: usize,
     ) -> Result<Vec<(usize, f32)>> {
-        if all_vectors.is_empty() || dim == 0 {
+        if all_vectors.is_empty() || dim == 0 || top_k == 0 {
             return Ok(Vec::new());
         }
+        if query_vec.len() != dim {
+            return Err(Error::InvalidVectorData(format!(
+                "query dimension {} does not match index dimension {dim}",
+                query_vec.len()
+            )));
+        }
 
-        let n = all_vectors.len() / dim;
-        let mut scores: Vec<(usize, f32)> = (0..n)
-            .map(|i| {
-                let v = &all_vectors[i * dim..(i + 1) * dim];
-                let score = Self::cosine_similarity(query_vec, v);
+        let query_norm = l2_norm(query_vec);
+        let mut scores: Vec<(usize, f32)> = all_vectors
+            .chunks_exact(dim)
+            .enumerate()
+            .map(|(i, v)| {
+                let score = if query_norm < 1e-10 {
+                    0.0
+                } else {
+                    cosine_with_precomputed_norm(query_vec, query_norm, v)
+                };
                 (i, score)
             })
             .collect();
 
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        scores.truncate(top_k);
+        if top_k < scores.len() {
+            scores.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1));
+            scores.truncate(top_k);
+        }
+        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         Ok(scores)
     }
 }

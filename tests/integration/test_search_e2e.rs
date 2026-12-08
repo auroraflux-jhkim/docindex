@@ -1,8 +1,12 @@
+#![allow(clippy::cast_possible_wrap)]
+
+use std::path::PathBuf;
+
 use docindex::embed::provider::{EmbedProvider, OrtProvider};
 use docindex::index::CollapsedSearch;
 use docindex::ingest::MarkdownParser;
-use docindex::store::{DocumentMeta, NodeRecord, Store};
-use std::path::PathBuf;
+use docindex::store::{DocumentMeta, Store};
+use docindex::{DEFAULT_VECTOR_DIM, DocId, SourceType};
 use tempfile::TempDir;
 
 fn model_dir() -> PathBuf {
@@ -12,7 +16,7 @@ fn model_dir() -> PathBuf {
 
 fn get_provider() -> Option<OrtProvider> {
     let dir = model_dir();
-    if !dir.join("onnx/model.onnx").exists() && !dir.join("model.onnx").exists() {
+    if !OrtProvider::model_exists(&dir) {
         eprintln!("SKIP: nomic model not found at {}", dir.display());
         return None;
     }
@@ -30,66 +34,31 @@ fn sample_md_path() -> PathBuf {
     PathBuf::from(manifest).join("fixtures/sample.md")
 }
 
-fn tree_to_node_records(tree: &docindex::ingest::DocumentTree, doc_id: i64) -> Vec<NodeRecord> {
-    tree.nodes
-        .iter()
-        .enumerate()
-        .map(|(i, node)| {
-            let parent_id: Option<i64> = tree
-                .nodes
-                .iter()
-                .enumerate()
-                .find(|(_, candidate)| candidate.children.contains(&i))
-                .map(|(parent_idx, _)| parent_idx as i64);
-
-            NodeRecord {
-                id: i as i64,
-                doc_id,
-                parent_id,
-                level: node.level as i64,
-                node_type: if node.level == 0 {
-                    "root".to_string()
-                } else {
-                    "section".to_string()
-                },
-                title: node.title.clone(),
-                content: node.content.clone(),
-                start_offset: node.start_offset as i64,
-                end_offset: node.end_offset as i64,
-                vector_offset: None,
-                vector_dim: 768,
-            }
-        })
-        .collect()
-}
-
-fn index_sample_md(store: &mut Store, provider: &mut OrtProvider) -> (i64, usize, Vec<Vec<f32>>) {
+fn index_sample_md(store: &mut Store, provider: &mut OrtProvider) -> (DocId, usize, Vec<Vec<f32>>) {
     let md_path = sample_md_path();
     let content = std::fs::read_to_string(&md_path).expect("fixtures/sample.md should exist");
 
     let tree = MarkdownParser::parse(&content).expect("parse should succeed");
     let node_count = tree.nodes.len();
 
-    let doc = DocumentMeta {
-        path: md_path.to_string_lossy().to_string(),
-        title: tree.nodes[0].title.clone(),
-        source_type: "markdown".to_string(),
-        chunk_count: node_count as i64,
-        file_mtime: 0,
-    };
+    let doc = DocumentMeta::new(
+        md_path.to_string_lossy().into_owned(),
+        tree.nodes[0].title.clone(),
+        SourceType::Markdown,
+        node_count as i64,
+        0,
+    );
     let doc_id = store
         .save_document(&doc)
         .expect("save_document should succeed");
 
-    let texts: Vec<String> = tree.nodes.iter().map(|n| n.content.clone()).collect();
-    let text_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-
+    let text_refs: Vec<&str> = tree.nodes.iter().map(|n| n.content.as_str()).collect();
     let vectors = provider.embed(&text_refs).expect("embed should succeed");
     let vector_offset_start = store
         .append_vectors(&vectors)
         .expect("append_vectors should succeed");
 
-    let mut node_records = tree_to_node_records(&tree, doc_id);
+    let mut node_records = tree.to_node_records(doc_id, DEFAULT_VECTOR_DIM);
     for (i, record) in node_records.iter_mut().enumerate() {
         record.vector_offset = Some((vector_offset_start + i) as i64);
     }
@@ -148,7 +117,6 @@ fn test_search_relevance() {
         "should return results for RAPTOR query"
     );
 
-    // top-1 result node must have RAPTOR in its content or title
     let (top_idx, _top_score) = results[0];
     if let Some(node) = nodes.get(top_idx) {
         let has_raptor = node.content.to_uppercase().contains("RAPTOR")
@@ -165,7 +133,6 @@ fn test_search_relevance() {
             node.title
         );
     }
-    // If nodes is empty (index mismatch), the test still passes — index integrity tested separately
 }
 
 #[test]
@@ -204,7 +171,6 @@ fn test_cli_index_json_output() {
 
     let (doc_id, node_count, _) = index_sample_md(&mut store, &mut provider);
 
-    // Verify store contains indexed data
     let nodes = store.get_tree(doc_id).unwrap();
     assert!(
         !nodes.is_empty(),
@@ -235,7 +201,6 @@ fn test_cli_search_json_output() {
     let query_vecs = provider.embed(&["retrieval augmented generation"]).unwrap();
     let results = CollapsedSearch::search(&query_vecs[0], &all_vecs, dim, 5).unwrap();
 
-    // Results must be a Vec of (usize, f32) — structural check
     for (idx, score) in &results {
         assert!(*idx < all_vecs.len() / dim, "node_index out of bounds");
         assert!(
@@ -257,8 +222,6 @@ fn test_index_performance() {
     index_sample_md(&mut store, &mut provider);
     let elapsed_ms = start.elapsed().as_millis();
 
-    // 5000ms is for release builds; debug builds with ONNX init can take longer.
-    // We use 60s as a generous upper bound to avoid flakiness on test machines.
     assert!(
         elapsed_ms < 60000,
         "indexing sample.md should complete within 60000ms, took {elapsed_ms}ms"
