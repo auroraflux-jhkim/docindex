@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added default 60 s HTTP timeout on `MlxProvider` and graceful Ctrl-C shutdown on `serve_http`.
 - Eliminated a latent slice-alignment panic (`bytemuck::cast_slice` on `Vec<u8>`) in `repack_vectors`.
 
+### Dependencies
+- Upgraded direct dependencies to their latest stable releases: `tokenizers` `0.21.4` → `0.23.2`, `pulldown-cmark` `0.12.2` → `0.13.6`, `nalgebra` `0.33.3` → `0.35.0`, `reqwest` `0.12.28` → `0.13.5` (default `rustls`), `notify` `8.2.2` → `9.0.0`, and `notify-debouncer-full` `0.7.0` → `0.8.0` (plus `clap` manifest constraint `4.5` → `4.6` matching `4.6.10`); refreshed `Cargo.lock` via `cargo update`.
+- Kept `ort` pinned at `=2.0.0-rc.12` (no stable `ort 2.0` release yet) and MSRV at `rust-version = "1.92"` (verified via `cargo +1.92.0 check --all-targets`).
+- Upgraded `actions/checkout` from `v4` to `v7` (Node 24 runtime) across all jobs in `.github/workflows/ci.yml`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
